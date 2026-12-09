@@ -8,7 +8,7 @@ HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>WebSSH</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css">
+  <link rel="stylesheet" href="/vendor/xterm.css">
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: #1e1e1e; color: #ddd;
@@ -672,8 +672,8 @@ HTML = r"""<!DOCTYPE html>
 
 <div id="toast"></div>
 
-<script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
+<script src="/vendor/xterm.js"></script>
+<script src="/vendor/xterm-fit.js"></script>
 <script>
 (function () {
   const $ = (id) => document.getElementById(id);

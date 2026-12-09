@@ -30,8 +30,8 @@ def install_security_headers(app):
         resp.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; "
-            "script-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; "
-            "style-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; "
+            "script-src 'self' 'unsafe-inline'; "       # 前端库已本地化（/vendor/），无外链
+            "style-src 'self' 'unsafe-inline'; "
             "connect-src 'self' ws: wss:; img-src 'self' data:; object-src 'none'; "
             "frame-ancestors 'none'; base-uri 'self'")
         if request.url.scheme == "https":

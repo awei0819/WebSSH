@@ -358,6 +358,8 @@ def make_dist(arch, with_data):
     os.makedirs(src_dst)
     for f in ("main.py", "core.py", "ssh.py", "files.py", "page.py"):   # 应用模块（入口 + 业务）
         shutil.copy2(os.path.join("src", f), os.path.join(src_dst, f))
+    for f in ("xterm.js", "xterm.css", "xterm-fit.js"):                 # 离线前端库（src/vendor/）
+        shutil.copy2(os.path.join("src", "vendor", f), os.path.join(src_dst, "vendor", f))
     if os.path.exists("test_e2e.py"):                        # 新机自检（自带 src 双路径兼容）
         shutil.copy2("test_e2e.py", os.path.join(src_dst, "test_e2e.py"))
     # 包内 README 面向使用者（英文默认 + 顶部切换中文）；项目 README（含构建/源码说明）不入包
@@ -437,6 +439,9 @@ def verify_dist(out, fmt):
     for f in ("main.py", "core.py", "ssh.py", "files.py", "page.py", "test_e2e.py"):
         if ("WebSSH/src/" + f) not in names:
             problems.append("缺应用文件 src/" + f)
+    for f in ("xterm.js", "xterm.css", "xterm-fit.js"):
+        if ("WebSSH/src/vendor/" + f) not in names:
+            problems.append("缺离线前端库 src/vendor/" + f)
     for f in ("README.md", "README.zh-CN.md"):
         if ("WebSSH/" + f) not in names:
             problems.append("缺 " + f)

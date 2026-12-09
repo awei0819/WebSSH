@@ -23,8 +23,8 @@ import webbrowser
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, Response
 
 from core import VERSION, install_security_headers
 from core import router as core_router
@@ -32,6 +32,20 @@ from ssh import router as ssh_router
 from files import router as files_router
 from page import HTML
 import core    # 启动横幅打印 core.DATA_DIR
+
+# 前端第三方库（xterm）随包离线提供。曾走 jsdelivr CDN：国内网络常不可达，
+# 库加载失败时登录/连接一切正常（标签还是绿的）但终端区域一片黑——故全部本地化，
+# 不再有任何外链依赖
+_VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+_VENDOR_ROUTES = {
+    "xterm.css": "text/css; charset=utf-8",
+    "xterm.js": "application/javascript; charset=utf-8",
+    "xterm-fit.js": "application/javascript; charset=utf-8",
+}
+_VENDOR_CACHE = {}
+for _name, _mime in _VENDOR_ROUTES.items():
+    with open(os.path.join(_VENDOR_DIR, _name), "rb") as _f:
+        _VENDOR_CACHE[_name] = (_mime, _f.read())
 
 
 def _loop_exc_filter(loop, context):
@@ -55,6 +69,16 @@ install_security_headers(app)
 app.include_router(core_router)
 app.include_router(ssh_router)
 app.include_router(files_router)
+
+
+@app.get("/vendor/{name}")
+async def vendor_asset(name: str):
+    """离线静态库（白名单 + 启动时读入内存；与页面 HTML 同级的公开资产，无鉴权）"""
+    item = _VENDOR_CACHE.get(name)
+    if item is None:
+        raise HTTPException(404)
+    mime, data = item
+    return Response(data, media_type=mime)
 
 
 @app.get("/")
