@@ -658,6 +658,20 @@ HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- 上传同名冲突裁决 -->
+<div class="overlay hidden" id="upconf-overlay">
+  <div class="card" style="width:400px">
+    <h1>目标文件已存在</h1>
+    <p id="upc-msg" style="font-size:13px;color:#ccc;white-space:pre-wrap;margin:0 0 16px;line-height:1.7"></p>
+    <div class="modal-actions">
+      <button type="button" class="ghost" id="upc-cancel">取消上传</button>
+      <button type="button" class="ghost" id="upc-skip">跳 过</button>
+      <button type="button" class="ghost" id="upc-keep">保留两者</button>
+      <button type="button" class="danger" id="upc-over">覆 盖</button>
+    </div>
+  </div>
+</div>
+
 <!-- 传输详情 弹窗 -->
 <div class="overlay hidden" id="tasks-overlay">
   <div class="card" style="width:540px">
@@ -1961,9 +1975,11 @@ HTML = r"""<!DOCTYPE html>
                              '&path=' + encodeURIComponent(path));
       applyFiles(s, data, keepInput);        // keepInput=后台刷新：不动输入框
     } catch (e) {
-      if (keepInput) return;                 // 后台刷新失败静默
+      if (keepInput) { fpStatus('刷新失败：' + (e.message || '网络错误'), true); return; }  // 后台刷新失败：状态行提示（不静默——否则用户以为路径坏了）
       if (/会话/.test(e.message || '')) { toast(e.message, true); return; }
-      showInvalidPath();                     // 路径不存在：标红 + 列表显示"无效路径"，不改输入内容
+      if (e.status === 403) { showInvalidPath('权限不足：无法读取该目录'); return; }
+      if (!e.status) { showInvalidPath('网络错误：无法连接 WebSSH 服务（服务重启中或网络不通）'); return; }
+      showInvalidPath();                     // 404 等：路径不存在
     }
   }
 
@@ -2035,8 +2051,8 @@ HTML = r"""<!DOCTYPE html>
   // ==================== 传输任务管理器（多任务并行展示 + 取消） ====================
   const TASKS = new Map();          // id -> task
   let taskSeq = 0;
-  const UP_PART = 16 * 1024 * 1024; // 上传分片 16MB
-  const UP_PAR = 5;                 // 并发分片数
+  const UP_PART = 16 * 1024 * 1024; // 上传分片 16MB（顺序提交；失败重传的损失上限即一片）
+  const UP_RETRY = 3;               // 单片连续失败自动重试上限（超过转失败，可手动重试续传）
 
   function activeTaskCount() {
     let n = 0;
@@ -2133,11 +2149,19 @@ HTML = r"""<!DOCTYPE html>
       } else {
         const st = document.createElement('span');
         const map = { done: '✓ 完成', failed: '✗ ' + (t.err || '失败'),
-                      cancelled: '已取消', cancelling: '取消中…', browser: '已转浏览器下载' };
+                      cancelled: '已取消', cancelling: '取消中…', browser: '已转浏览器下载',
+                      skipped: '已跳过' };
         st.textContent = map[t.status] || t.status;
         if (t.status === 'done') st.style.color = '#4ec9b0';
         if (t.status === 'failed') st.style.color = '#f48771';
         meta.appendChild(st);
+        if (t.kind === 'up' && t.status === 'failed' && t.retry) {   // 失败上传：从断点续传
+          const rb = document.createElement('button');
+          rb.className = 'task-cancel';
+          rb.textContent = '重试';
+          rb.onclick = () => t.retry();
+          meta.appendChild(rb);
+        }
       }
 
       row.append(head, bar, meta);
@@ -2151,83 +2175,171 @@ HTML = r"""<!DOCTYPE html>
   };
   $('btn-clear-done').onclick = () => {
     TASKS.forEach((t, id) => {
-      if (t.status !== 'running' && t.status !== 'cancelling') TASKS.delete(id);
+      if (t.status !== 'running' && t.status !== 'cancelling') {
+        // 失败的上传在远端留有断点残片：清掉任务记录时一并丢弃，避免隐藏文件泄漏
+        if (t.kind === 'up' && t.status === 'failed' && t.token && t.tid) {
+          api('/api/upload/cancel?token=' + encodeURIComponent(t.token) +
+              '&tid=' + encodeURIComponent(t.tid) + '&discard=true', { method: 'POST' }).catch(() => {});
+        }
+        TASKS.delete(id);
+      }
     });
     updateTaskBadge();
     renderTasks();
   };
 
-  // ---------- 上传：分片并行（每片独立 PUT + offset 随机写） ----------
+  // ---------- 上传：断点续传（远端隐藏残片 + 顺序提交 + 原子改名，详见 /api/upload/* 后端） ----------
+  function newTid() {                 // 传输 id：一次上传的整个生命周期（含失败重试、断线重连）复用，
+    const b = new Uint8Array(8);      // 服务端据此找到远端残片文件
+    crypto.getRandomValues(b);
+    return Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+  }
+
+  function askConflict(name) {       // 同名冲突裁决：覆盖 / 保留两者 / 跳过 / 取消上传
+    return new Promise((resolve) => {
+      const ov = $('upconf-overlay');
+      const demo = name.startsWith('.') ? name + '(1)'            // 与后端 _next_free_name 一致
+                                                        : name.replace(/(\.[^.]+)?$/, '(1)$1');
+      $('upc-msg').textContent = `服务器上已存在 “${name}”：\n覆盖将替换原文件；保留两者会自动命名为 ${demo} 样式。`;
+      ov.classList.remove('hidden');
+      const done = (v) => { ov.classList.add('hidden'); document.removeEventListener('keydown', onKey); resolve(v); };
+      const onKey = (e) => { if (e.key === 'Escape') done(null); };
+      document.addEventListener('keydown', onKey);
+      $('upc-over').onclick = () => done('overwrite');
+      $('upc-keep').onclick = () => done('keep_both');
+      $('upc-skip').onclick = () => done('skip');
+      $('upc-cancel').onclick = () => done(null);
+    });
+  }
+
+  function sendUpPart(tk, tid, off, blob, ac, onProg) {   // 单片 PUT（XHR 以取上传进度）
+    return new Promise((resolve, reject) => {
+      const x = new XMLHttpRequest();
+      const onAbort = () => { try { x.abort(); } catch (e) {} };
+      ac.signal.addEventListener('abort', onAbort, { once: true });
+      x.open('PUT', '/api/upload/part?token=' + encodeURIComponent(tk) +
+             '&tid=' + encodeURIComponent(tid) + '&offset=' + off);
+      x.upload.onprogress = (e) => onProg(e.loaded);
+      x.onload = () => {
+        if (x.status === 200) {
+          try { resolve(JSON.parse(x.responseText)); } catch (e) { reject({ message: '响应异常' }); }
+        } else {
+          let msg = 'HTTP ' + x.status;
+          try { msg = JSON.parse(x.responseText).detail || msg; } catch (e) {}
+          reject({ status: x.status, message: msg });
+        }
+      };
+      x.onerror = () => reject({ status: 0, message: '网络错误' });
+      x.onabort = () => reject({ status: -1, message: '已中止' });
+      x.send(blob);
+    });
+  }
+
   function startUpload(sess, dir, file) {
     const t = mkTask('up', sess, file.name, file.size);
-    const tk = sess.token;
-    if (!tk) { t.status = 'failed'; t.err = '会话未连接'; finishTask(t, sess, dir); return; }
-
-    const nParts = Math.max(1, Math.ceil(file.size / UP_PART));
-    const loaded = new Array(nParts).fill(0);
-    const xhrs = new Set();
-    let nextPart = 0, failure = null;
-
-    t.cancel = () => {
-      t.status = 'cancelling';
-      xhrs.forEach(x => { try { x.abort(); } catch (e) {} });
+    if (!sess.token) { t.status = 'failed'; t.err = '会话未连接'; finishTask(t, sess, dir); return; }
+    const tid = newTid();
+    t.token = sess.token;
+    t.tid = tid;
+    t.retry = () => {                 // 失败重试：沿用 tid 与已裁决的冲突策略，从远端断点继续
+      const s = sessions.get(t.sessId);
+      if (!s || !s.token) { toast('会话已断开，请重新连接后再重试', true); return; }
+      t.token = s.token;              // 重连后 token 已变，刷新之
+      t.status = 'running'; t.err = '';
       renderTasks();
+      runUpload(t, s, dir, file, tid, t.conflict || 'ask');
+    };
+    runUpload(t, sess, dir, file, tid, 'ask');
+  }
+
+  async function runUpload(t, sess, dir, file, tid, conflict0) {
+    const q = (p) => Object.keys(p).map(k => k + '=' + encodeURIComponent(p[k])).join('&');
+    const ac = new AbortController();
+    t.cancel = () => { t.status = 'cancelling'; try { ac.abort(); } catch (e) {} renderTasks(); };
+    const fail = (msg) => { if (t.status === 'running') { t.status = 'failed'; t.err = msg || '失败'; } };
+
+    const prep = (cf) => api('/api/upload/prepare?' + q({
+      token: t.token, tid, path: dir, name: file.name, total: file.size, conflict: cf
+    }), { method: 'POST', signal: ac.signal });
+
+    const stopIfCancelled = async () => {    // 取消收尾：删远端残片
+      if (t.status !== 'cancelling') return false;
+      try {
+        await api('/api/upload/cancel?' + q({ token: t.token, tid, discard: 'true' }), { method: 'POST' });
+      } catch (e) {}
+      t.status = 'cancelled';
+      return true;
     };
 
-    function sendPart(i) {
-      return new Promise((resolve) => {
-        const x = new XMLHttpRequest();
-        xhrs.add(x);
-        const off = i * UP_PART;
-        const blob = file.slice(off, Math.min(file.size, off + UP_PART));
-        x.open('PUT', '/api/upload?token=' + encodeURIComponent(tk) +
-               '&path=' + encodeURIComponent(dir) +
-               '&name=' + encodeURIComponent(file.name) +
-               '&offset=' + off);
-        x.upload.onprogress = (e) => {
-          const d = e.loaded - loaded[i];
-          loaded[i] = e.loaded;
-          t.sent += d;
-          taskTick(t);
-        };
-        const done = () => { xhrs.delete(x); resolve(); };
-        x.onload = () => {
-          if (x.status === 200) { done(); return; }
-          if (!failure) {
-            let msg = 'HTTP ' + x.status;
-            try { msg = JSON.parse(x.responseText).detail || msg; } catch (e) {}
-            failure = msg;
-            t.status = 'failed'; t.err = msg;
-            xhrs.forEach(o => { try { o.abort(); } catch (e) {} });
-          }
-          done();
-        };
-        x.onerror = () => {
-          if (t.status !== 'cancelling' && !failure) { t.status = 'failed'; t.err = '网络错误'; }
-          xhrs.forEach(o => { try { o.abort(); } catch (e) {} });
-          done();
-        };
-        x.onabort = done;
-        x.send(blob);
-      });
-    }
-
-    (async () => {
-      const workers = [];
-      for (let k = 0; k < Math.min(UP_PAR, nParts); k++) {
-        workers.push((async () => {
-          while (t.status === 'running' && !failure) {
-            const i = nextPart++;
-            if (i >= nParts) break;
-            await sendPart(i);
-          }
-        })());
+    try {
+      // 1) prepare：冲突裁决 + 取断点（残片已存在时返回已提交字节数）
+      let conflict = conflict0, committed = 0;
+      for (;;) {
+        const r = await prep(conflict);
+        if (r.state === 'ready') { committed = r.committed; break; }
+        if (r.state === 'skipped') { t.status = 'skipped'; break; }
+        if (r.state === 'conflict') {
+          const pick = await askConflict(file.name);
+          if (await stopIfCancelled() || t.status !== 'running') break;
+          if (!pick) { t.status = 'cancelled'; break; }
+          if (pick === 'skip') { t.status = 'skipped'; break; }
+          conflict = pick;                   // 覆盖 / 保留两者：带策略重调 prepare
+          continue;
+        }
+        fail('协议状态异常：' + r.state);
+        break;
       }
-      await Promise.all(workers);
-      if (t.status === 'running' && !failure) { t.status = 'done'; t.sent = file.size; }
-      else if (t.status === 'cancelling') t.status = 'cancelled';
-      finishTask(t, sess, dir);
-    })();
+      t.conflict = conflict;                 // 重试时沿用已裁决的策略
+
+      // 2) 顺序分片 + 3) 原子提交（incomplete 时回到分片循环继续补）
+      t.sent = committed; t.lastSent = committed; t.lastTick = performance.now();
+      let off = committed, fails = 0;
+      uploadLoop:
+      while (t.status === 'running') {
+        while (t.status === 'running' && off < file.size) {
+          const blob = file.slice(off, Math.min(file.size, off + UP_PART));
+          try {
+            const r = await sendUpPart(t.token, tid, off, blob, ac,
+                                       (dl) => { t.sent = off + dl; taskTick(t); });
+            off = r.committed; t.sent = off; fails = 0;   // 以服务端确认为准
+          } catch (e) {
+            if (await stopIfCancelled() || t.status !== 'running') break uploadLoop;
+            if (e.status === 404) {          // 服务端重启丢了内存态：残片还在，重取断点继续
+              const r = await prep(conflict);
+              if (r.state !== 'ready') { fail('断点恢复失败：' + (r.state || '未知')); break uploadLoop; }
+              off = r.committed; t.sent = off; t.lastSent = off; continue;
+            }
+            if (e.status === 409) { fail(e.message); break uploadLoop; }   // SSH 断开：留残片待重试
+            if (++fails <= UP_RETRY) {       // 网络抖动：重发同片（服务端幂等去重）
+              await new Promise(r => setTimeout(r, 800));
+              continue;
+            }
+            fail(e.message || '网络错误');
+            break uploadLoop;
+          }
+        }
+        if (t.status !== 'running' || off < file.size) break;
+        // ask 只在 prepare 阶段有意义（目标存在才需要裁决）；无冲突时一路保持 'ask' 到
+        // 提交，commit 端点不认——无冲突场景下覆盖与"未发生冲突"等价，归一为 overwrite
+        const cf = conflict === 'ask' ? 'overwrite' : conflict;
+        const r = await api('/api/upload/commit?' + q({ token: t.token, tid, conflict: cf }),
+                            { method: 'POST', signal: ac.signal });
+        if (r.state === 'completed') {
+          t.status = 'done'; t.sent = file.size;
+          if (r.name && r.name !== file.name) toast('已保留为 ' + r.name);
+          break;
+        }
+        if (r.state === 'incomplete') { off = r.committed; fails = 0; t.sent = off; continue uploadLoop; }
+        fail('提交失败：' + (r.state || '未知'));
+        break;
+      }
+      await stopIfCancelled();
+    } catch (e) {
+      if (await stopIfCancelled()) { /* 取消 */ }
+      else fail((e && e.message) || '网络错误');
+    }
+    t.speed = 0;
+    finishTask(t, sess, dir);
   }
 
   // 上传入口：多选文件逐个建任务（同一时刻一个文件内并行、文件间串行）

@@ -5,6 +5,9 @@
 # 运行数据（含加密的服务器凭据与账号哈希，严禁入库）
 data/
 
+# 运行日志（core.setup_logging 生成）
+logs/
+
 # 发布产物与构建缓存（由 pack.py 生成/下载）
 build_cache/
 *.zip

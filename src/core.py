@@ -4,6 +4,8 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
+import logging.handlers
 import os
 import re
 import secrets
@@ -16,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 router = APIRouter()
 
-VERSION = "v2.2.3"
+VERSION = "v2.3.0"
 
 def install_security_headers(app):
     """安全响应头：防嗅探/防点击劫持/禁缓存；HTTPS 时附加 HSTS"""
@@ -50,6 +52,38 @@ _GROUP_RESERVED = ("*", "fav")   # 树节点保留 key（收藏夹/全部主机�
 HOSTS_FILE = os.path.join(DATA_DIR, "hosts.json")
 KEY_FILE = os.path.join(DATA_DIR, "secret.key")
 KNOWN_HOSTS = os.path.join(DATA_DIR, "known_hosts")
+# 运行日志目录（访问/SSH/传输/认证事件，按天滚动）；WEBSSH_LOG_DIR 可重定向（e2e 隔离）
+LOG_DIR = os.environ.get("WEBSSH_LOG_DIR") or os.path.join(BASE_DIR, "logs")
+
+
+def setup_logging():
+    """详细运行时日志：logs/app.log（INFO 全量 + 按天滚动，默认保留 7 天）+ 控制台（仅
+    WARNING 以上，弹窗运行时不刷屏）。uvicorn 的访问/错误日志一并路由进文件（main.py
+    传 log_config=None 交由本函数接管）。幂等：重复调用不叠加 handler。"""
+    root = logging.getLogger()
+    if any(getattr(h, "_webssh", False) for h in root.handlers):
+        return
+    os.makedirs(LOG_DIR, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    fh = logging.handlers.TimedRotatingFileHandler(
+        os.path.join(LOG_DIR, "app.log"), when="midnight", backupCount=7,
+        encoding="utf-8")
+    fh.setFormatter(fmt); fh._webssh = True
+    root.addHandler(fh)
+    ch = logging.StreamHandler()
+    ch.setLevel(logging.WARNING); ch.setFormatter(fmt); ch._webssh = True
+    root.addHandler(ch)
+    root.setLevel(logging.INFO)
+    # 接管 uvicorn 各 logger：CLI 启动（-m uvicorn）时其默认配置会挂自有 handler 且
+    # propagate=False，不接管的话访问/错误日志进不了文件；替换后两种启动方式行为一致
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi"):
+        lg = logging.getLogger(name)
+        lg.handlers = [fh, ch]
+        lg.propagate = False
+        lg.setLevel(logging.INFO)
+
+
+log = logging.getLogger("webssh.core")
 
 
 # ============================================================
@@ -226,6 +260,7 @@ def _login_guard(user: str):
     if rec:
         if rec[1] and rec[1] > time.time():
             left = int(rec[1] - time.time()) + 1
+            log.warning("login locked key=%s 剩余 %ds", user, left)
             raise HTTPException(429, f"失败次数过多，请 {left // 60} 分 {left % 60} 秒后再试")
         if rec[1] and rec[1] <= time.time():    # 锁过期，清零重新计
             _LOGIN_FAILS.pop(user, None)
@@ -259,13 +294,16 @@ async def login(request: Request, body: dict, response: Response):
         await _hash_pw_async(password, _DUMMY_SALT)  # 恒时：防用户名枚举
         _login_fail(user)
         _login_fail("ip:" + client_ip)
+        log.warning("login fail user=%s ip=%s（用户不存在）", user, client_ip)
         raise HTTPException(401, "账号或密码错误")
     if not hmac.compare_digest(rec["hash"], await _hash_pw_async(password, rec["salt"])):
         _login_fail(user)
         _login_fail("ip:" + client_ip)
+        log.warning("login fail user=%s ip=%s（密码错误）", user, client_ip)
         raise HTTPException(401, "账号或密码错误")
     _LOGIN_FAILS.pop(user, None)
     _LOGIN_FAILS.pop("ip:" + client_ip, None)
+    log.info("login ok user=%s ip=%s", user, client_ip)
     response.set_cookie("webssh_session", _issue_login_token(user),
                         httponly=True, samesite="strict", secure=request.url.scheme == "https",
                         max_age=SESSION_HOURS * 3600)
@@ -312,6 +350,7 @@ async def change_my_password(request: Request, body: dict, _: None = Depends(req
         rec["hash"] = new_hash
         rec["pwver"] = rec.get("pwver", 1) + 1   # 版本+1：该用户所有旧 Cookie 立即作废
         _save_auth()
+    log.info("password changed user=%s（该用户旧凭证全部作废）", u)
     return {"ok": True}
 
 
@@ -334,7 +373,7 @@ async def list_users(request: Request, _: None = Depends(require_auth)):
 
 @router.post("/api/users", status_code=201)
 async def create_user(request: Request, body: dict, _: None = Depends(require_auth)):
-    _need_admin(request)
+    cur = _need_admin(request)
     name = str(body.get("user") or "").strip()
     pwd = str(body.get("password") or "")
     if not re.fullmatch(r"[A-Za-z0-9_.\-]{2,32}", name):
@@ -351,6 +390,7 @@ async def create_user(request: Request, body: dict, _: None = Depends(require_au
         AUTH["users"][name] = {"salt": salt, "hash": pw_hash,
                                "admin": bool(body.get("admin")), "pwver": 1}
         _save_auth()
+    log.info("user created name=%s by=%s", name, cur)
     return {"ok": True}
 
 
@@ -371,6 +411,7 @@ async def delete_user(request: Request, name: str, _: None = Depends(require_aut
             raise HTTPException(404, "用户不存在")
         del AUTH["users"][name]
         _save_auth()
+    log.info("user deleted name=%s by=%s", name, cur)
     with _STORE_LOCK:                      # 该用户名下资产与分组一并删除（否则成孤儿数据）
         groups = _load_groups()
         groups.pop(name, None)
@@ -401,6 +442,7 @@ async def reset_user_password(request: Request, name: str, body: dict, _: None =
         rec["hash"] = new_hash
         rec["pwver"] = rec.get("pwver", 1) + 1   # 被重置用户的所有旧 Cookie 立即作废
         _save_auth()
+    log.info("password reset user=%s by=%s（被重置用户旧凭证全部作废）", name, _need_user(request))
     return {"ok": True}
 
 

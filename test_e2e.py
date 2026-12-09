@@ -27,6 +27,7 @@ _sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sr
 # 数据目录隔离必须在 import main/core 之前：core 在导入时就读取 secret.key/auth.json。
 # e2e 绝不触碰真实 data/（历史上测试后 rm -rf 清理曾误删用户真实主机数据）
 os.environ["WEBSSH_DATA_DIR"] = tempfile.mkdtemp(prefix="webssh_e2e_data_")
+os.environ["WEBSSH_LOG_DIR"] = tempfile.mkdtemp(prefix="webssh_e2e_log_")
 import main as WebSSH      # 入口模块（src/main.py）
 import core
 
@@ -119,6 +120,25 @@ class DummySFTP(paramiko.SFTPServerInterface):
     def rmdir(self, path):
         try:
             os.rmdir(self._real(path))
+        except OSError as e:
+            return paramiko.SFTPServer.convert_errno(e.errno)
+        return paramiko.SFTP_OK
+
+    def rename(self, oldpath, newpath):
+        try:
+            os.rename(self._real(oldpath), self._real(newpath))   # Windows 上目标存在会抛错，
+        except OSError as e:                                      # 与"不许覆盖"的 SFTPv3 语义一致
+            return paramiko.SFTPServer.convert_errno(e.errno)
+        return paramiko.SFTP_OK
+
+    def posix_rename(self, oldpath, newpath):
+        # posix-rename@openssh.com 扩展：替换语义（本地 os.rename 在 POSIX 上即替换；
+        # Windows 测试机上先删再改名模拟之）
+        src, dst = self._real(oldpath), self._real(newpath)
+        try:
+            if os.name == "nt" and os.path.exists(dst):
+                os.remove(dst)
+            os.rename(src, dst)
         except OSError as e:
             return paramiko.SFTPServer.convert_errno(e.errno)
         return paramiko.SFTP_OK
@@ -518,72 +538,139 @@ def main():
             assert "子目录" in names
             assert any(e["is_dir"] and e["name"] == "子目录" for e in r.json()["entries"])
 
-            content = "你好 webssh，e2e 上传内容 12345"
-            r = c.put(f"/api/upload?{q}&path={quote(base)}&name=demo.txt", content=content.encode())
-            assert r.status_code == 200 and r.json()["written"] == len(content.encode()), r.text
+            # 上传协议助手：prepare → part* → commit（断点残片 + 顺序提交 + 原子改名）
+            def up_prepare(tid, name, total, conflict="overwrite", expect=200, path=None):
+                r = c.post(f"/api/upload/prepare?{q}&path={quote(path or base)}&name={quote(name)}"
+                           f"&tid={tid}&total={total}&conflict={conflict}")
+                assert r.status_code == expect, (name, r.status_code, r.text)
+                return r.json()
+
+            def up_part(tid, offset, chunk, expect=200):
+                r = c.put(f"/api/upload/part?{q}&tid={tid}&offset={offset}", content=chunk)
+                assert r.status_code == expect, (tid, offset, r.status_code, r.text)
+                return r.json()
+
+            def up_commit(tid, conflict="overwrite", expect=200):
+                r = c.post(f"/api/upload/commit?{q}&tid={tid}&conflict={conflict}")
+                assert r.status_code == expect, r.text
+                return r.json()
+
+            def remote_list():
+                return {e["name"] for e in c.get(f"/api/files?{q}&path={quote(base)}").json()["entries"]}
+
+            content = "你好 webssh，e2e 上传内容 12345".encode()
+            assert up_prepare("e2e-demo", "demo.txt", len(content)) == {"state": "ready", "committed": 0}
+            r = up_part("e2e-demo", 0, content)
+            assert r["committed"] == len(content), r
+            assert up_commit("e2e-demo") == {"state": "completed", "name": "demo.txt"}
+            assert ".demo.txt.webssh-e2e-demo.part" not in remote_list()   # 残片已随提交消失
 
             r = c.get(f"/api/files?{q}&path={quote(base)}")
             entry = next(e for e in r.json()["entries"] if e["name"] == "demo.txt")
-            assert entry["size"] == len(content.encode())
+            assert entry["size"] == len(content)
 
             # 下载预检：存在（回大小）/ 不存在（不报错）
             r = c.get(f"/api/stat?{q}&path={quote(base + '/demo.txt')}")
             assert r.status_code == 200 and r.json()["exists"] is True, r.text
-            assert r.json()["size"] == len(content.encode())
+            assert r.json()["size"] == len(content)
             r = c.get(f"/api/stat?{q}&path={quote(base + '/no_such_file')}")
             assert r.status_code == 200 and r.json()["exists"] is False
 
             r = c.get(f"/api/download?{q}&path={quote(base + '/demo.txt')}")
-            assert r.status_code == 200 and r.content.decode() == content
+            assert r.status_code == 200 and r.content == content
             assert "demo.txt" in r.headers["content-disposition"]
 
             r = c.delete(f"/api/files?{q}&path={quote(base + '/demo.txt')}")
             assert r.status_code == 200
-            r = c.get(f"/api/files?{q}&path={quote(base)}")
-            assert all(e["name"] != "demo.txt" for e in r.json()["entries"])
+            assert "demo.txt" not in remote_list()
 
-            r = c.put(f"/api/upload?{q}&path={quote(base)}&name=../evil", content=b"x")
-            assert r.status_code == 400
-            # 目标无写权限（路径含 secret 段）：必须 403，且绝不能走"创建"分支清空文件
-            r = c.put(f"/api/upload?{q}&path={quote(base)}&name=secret", content=b"x")
-            assert r.status_code == 403, r.text
+            up_prepare("e2e-evil", "../evil", 1, expect=400)
+            # 目录不可写（路径含 secret 段）：prepare 建残片即 403，目标文件不可能被碰
+            up_prepare("e2e-secret", "x.txt", 1, path=base + "/secret", expect=403)
             print("3) SFTP 列表/上传/下载/删除   OK")
 
-            # ===== 3.5) 分片乱序上传 + 下载完整性 =====
-            import hashlib
+            # ===== 3.5) 断点续传协议：乱序拒绝 / 断点接管 / 幂等重发 / 冲突策略 / 覆盖回归 =====
             data = os.urandom(3 * 1024 * 1024)
             part = 1 << 20
-            for off in (2 * part, part, 0):
-                r = c.put(f"/api/upload?{q}&path={quote(base)}&name=big.bin&offset={off}",
-                          content=data[off:off + part])
-                assert r.status_code == 200, (off, r.text)
+            tid = "e2e-big"
+            up_prepare(tid, "big.bin", len(data))
+            up_part(tid, 2 * part, data[2 * part:], expect=400)          # 乱序：committed=0
+            up_part(tid, 0, b"x" * (len(data) + 2048), expect=400)       # 越界：CL 前置拦截
+            up_part(tid, 0, data[:part])
+            up_part(tid, part, data[part:2 * part])
+            r = up_commit(tid)                                           # 不完整提交：返回断点而非报错
+            assert r["state"] == "incomplete" and r["committed"] == 2 * part, r
+            r = up_part(tid, 0, data[:part])                             # 幂等重发：原样 → dup 放行
+            assert r.get("dup") is True and r["committed"] == 2 * part, r
+            up_part(tid, 0, b"W" * part, expect=400)                     # 重发但内容被篡改 → 拒绝
+            r = up_prepare(tid, "big.bin", len(data))                    # 断点接管：同 tid 重 prepare
+            assert r == {"state": "ready", "committed": 2 * part}, r
+            up_part(tid, 2 * part, data[2 * part:])
+            r = up_prepare(tid, "big.bin", len(data))                    # 二次 prepare：复用已注册
+            assert r == {"state": "ready", "committed": len(data)}, r    # 记录而非重置（防锁被换）
+            assert up_commit(tid)["state"] == "completed"
             r = c.get(f"/api/download?{q}&path={quote(base + '/big.bin')}")
-            assert r.status_code == 200 and len(r.content) == len(data)
-            assert hashlib.sha256(r.content).digest() == hashlib.sha256(data).digest()
-            r = c.put(f"/api/upload?{q}&path={quote(base)}&name=empty.txt&offset=0", content=b"")
-            assert r.status_code == 200
-            r = c.get(f"/api/download?{q}&path={quote(base + '/empty.txt')}")
-            assert r.status_code == 200 and r.content == b""
-            small = os.urandom(2 * 256 * 1024)
+            assert r.status_code == 200 and r.content == data
+
+            # 空文件：0 片直接提交
+            up_prepare("e2e-empty", "empty.txt", 0)
+            assert up_commit("e2e-empty")["state"] == "completed"
+            assert c.get(f"/api/download?{q}&path={quote(base + '/empty.txt')}").content == b""
+
+            # 同名冲突策略：ask → conflict 态；skip → 跳过；keep_both → 自动改名 big.bin(1)
+            assert up_prepare("e2e-ask", "big.bin", 5, conflict="ask")["state"] == "conflict"
+            assert up_prepare("e2e-sk", "big.bin", 5, conflict="skip")["state"] == "skipped"
+            up_prepare("e2e-kb", "big.bin", 5, conflict="keep_both")
+            up_part("e2e-kb", 0, b"12345")
+            r = up_commit("e2e-kb", conflict="keep_both")
+            assert r == {"state": "completed", "name": "big(1).bin"}, r
+
+            # 短文件覆盖（回归）：1MB 旧文件被 100KB 新文件覆盖，绝无尾巴残留
+            big_old = os.urandom(1024 * 1024)
+            up_prepare("e2e-tail", "tail.bin", len(big_old))
+            up_part("e2e-tail", 0, big_old)
+            assert up_commit("e2e-tail")["state"] == "completed"
+            small_new = os.urandom(100 * 1024)
+            up_prepare("e2e-tail2", "tail.bin", len(small_new))
+            up_part("e2e-tail2", 0, small_new)
+            assert up_commit("e2e-tail2")["state"] == "completed"
+            assert c.get(f"/api/download?{q}&path={quote(base + '/tail.bin')}").content == small_new
+
+            # 并发双发同片：服务端锁串行化，先写后 dup 校验，双双成功且内容正确
+            small = os.urandom(256 * 1024)
             errs = []
 
-            def up_part(off, chunk):
+            def up_thread(off, chunk):
                 try:
-                    rr = c.put(f"/api/upload?{q}&path={quote(base)}&name=conc.bin&offset={off}",
-                               content=chunk)
-                    if rr.status_code != 200:
+                    rr = c.put(f"/api/upload/part?{q}&tid=e2e-conc&offset={off}", content=chunk)
+                    if rr.status_code != 200 or rr.json()["committed"] != len(small):
                         errs.append((off, rr.status_code, rr.text))
                 except Exception as e:
                     errs.append((off, repr(e)))
 
-            ths = [threading.Thread(target=up_part, args=(o, small[o:o + 256 * 1024]))
-                   for o in (0, 256 * 1024)]
+            up_prepare("e2e-conc", "conc.bin", len(small))
+            ths = [threading.Thread(target=up_thread, args=(0, small)) for _ in range(2)]
             [t.start() for t in ths]
             [t.join() for t in ths]
             assert not errs, errs
-            r = c.get(f"/api/download?{q}&path={quote(base + '/conc.bin')}")
-            assert r.status_code == 200 and r.content == small
-            print("3.5) 分片乱序/并发上传+下载完整性 OK")
+            assert up_commit("e2e-conc")["state"] == "completed"
+            assert c.get(f"/api/download?{q}&path={quote(base + '/conc.bin')}").content == small
+
+            # 残片被外部改大（超出 total）→ commit 明确 400，绝不 incomplete（防前端死循环）
+            up_prepare("e2e-over", "over.bin", 10)
+            up_part("e2e-over", 0, b"0123456789")
+            with open(os.path.join(tmpdir, ".over.bin.webssh-e2e-over.part"), "ab") as fh:
+                fh.write(b"garbage")
+            up_commit("e2e-over", expect=400)
+            c.post(f"/api/upload/cancel?{q}&tid=e2e-over&discard=true")
+
+            # 取消弃片；未知 tid → 404（前端据此重 prepare 恢复断点）
+            up_prepare("e2e-cc", "cc.bin", 10)
+            up_part("e2e-cc", 0, b"0123456789")
+            assert c.post(f"/api/upload/cancel?{q}&tid=e2e-cc&discard=true").json()["state"] == "cancelled"
+            assert ".cc.bin.webssh-e2e-cc.part" not in remote_list()
+            up_part("e2e-nosuch", 0, b"x", expect=404)
+            print("3.5) 断点续传/冲突策略/覆盖回归 OK")
 
         # ===== 4) 认证失败错误回传 =====
         with ws_open(admin_ck) as ws:
@@ -763,7 +850,7 @@ def main():
             print("8) 洪峰(8MB)背压与零丢失      OK")
 
         print("")
-        print("全部 E2E 测试通过 ✅")
+        print("全部 E2E 测试通过 (all green)")   # 纯 ASCII：GBK 控制台打不出 emoji 会在此崩掉
     finally:
         for _hid in (hid, locals().get("hid2"), locals().get("hid3")):
             if _hid:

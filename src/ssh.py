@@ -1,5 +1,6 @@
 """SSH 连接、会话管理与 WebSocket 终端（asyncssh 全异步）"""
 import asyncio
+import logging
 import codecs
 import json
 import os
@@ -16,6 +17,8 @@ from core import (
 
 router = APIRouter()
 
+log = logging.getLogger("webssh.ssh")
+
 # SSH 会话（asyncssh 全异步：每会话零线程，终端与 SFTP 共用一条连接）
 # ============================================================
 class Session:
@@ -24,16 +27,8 @@ class Session:
         self.owner = owner                # 绑定创建者（防其他用户盗用 token）
         self.sftp = None                  # 惰性创建的 SFTP 客户端（原生异步流水线）
         self.sftp_lock = asyncio.Lock()
-        self.upload_locks = {}            # 目标文件名 -> asyncio.Lock（多分片并发建文件用）
-
-    def upload_lock(self, target: str) -> asyncio.Lock:
-        lk = self.upload_locks.get(target)
-        if lk is None:
-            lk = asyncio.Lock()
-            self.upload_locks[target] = lk
-        return lk
-        # 注意：不做"单个分片传完即释放"——分片 PUT 相互独立，提前释放会破坏
-        # 并发分片建文件的互斥；条目随会话在 close() 里统一 clear（会话级泄漏边界）
+        self.transfers = {}               # 上传 id -> {target,stage,total,committed,lock}（断点续传协议，
+                                          # 内存态仅加速；断点真身在远端残片文件里，重启后 prepare 重建）
 
     async def get_sftp(self):
         async with self.sftp_lock:
@@ -49,7 +44,7 @@ class Session:
         # abort() 强断后由会话钩子 connection_lost 兜底通知（实测：优雅退出/网络断开/abort
         # 三种场景都触发它）→ 给 pump 投哨兵 → 前端收到 {"type":"closed"}
         self.sftp = None
-        self.upload_locks.clear()        # 清理锁字典（泄漏边界从进程级缩到会话级）
+        self.transfers.clear()           # 上传断点协议的内存态（远端残片仍在，客户端重连可续传）
         self.conn.abort()
 
 
@@ -138,14 +133,19 @@ async def _do_connect(hostname, port, username, password, key, key_passphrase, t
             known_hosts=core.KNOWN_HOSTS, keepalive_interval=30,
             connect_timeout=15, compression_algs=[], **kwargs), timeout=20)
     except asyncio.TimeoutError:
+        log.warning("ssh connect fail %s:%s 超时", hostname, port)
         raise ValueError("连接超时")
     except asyncssh.HostKeyNotVerifiable:
+        log.warning("ssh connect fail %s:%s 主机密钥校验失败", hostname, port)
         raise ValueError("主机密钥校验失败：未知主机需勾选信任，或服务器密钥已变更")
     except asyncssh.PermissionDenied as e:
+        log.warning("ssh connect fail %s@%s:%s 认证失败", username, hostname, port)
         raise ValueError("Authentication failed: " + str(e.reason))
     except asyncssh.KeyExchangeFailed as e:
+        log.warning("ssh connect fail %s:%s 密钥协商失败: %s", hostname, port, e)
         raise ValueError("密钥协商失败（服务器算法过旧或不兼容）: " + str(e))
     except (OSError, asyncssh.Error) as e:
+        log.warning("ssh connect fail %s:%s %s: %s", hostname, port, type(e).__name__, e)
         raise ValueError("连接失败: " + str(e))
     return conn
 
@@ -218,15 +218,18 @@ async def ssh_ws(ws: WebSocket):
     host = ws.headers.get("host", "")
     if (origin and host and origin not in (f"http://{host}", f"https://{host}")
             and origin not in _EXTRA_ORIGINS):
+        log.warning("ws 拒绝 origin=%s host=%s（CSWSH 校验）", origin, host)
         await ws.close(code=4403)
         return
     ws_user = _cur_user(ws.cookies)         # 登录过期：4401 关闭，前端引导重新登录
     if not ws_user:
+        log.warning("ws 拒绝：登录过期/未登录")
         await ws.close(code=4401)
         return
     # 每用户活跃会话上限（防单人占满全部资源）
     _user_count = sum(1 for v in SESSIONS.values() if v.owner == ws_user)
     if _user_count >= _MAX_SESSIONS_PER_USER:
+        log.warning("ws 拒绝：user=%s 达会话上限（%d）", ws_user, _user_count)
         await ws.send_text(json.dumps({"type": "error", "message":
             f"已达会话上限（{_MAX_SESSIONS_PER_USER}），请先关闭部分标签页再连接"}))
         await ws.close(code=4400)
@@ -307,6 +310,7 @@ async def ssh_ws(ws: WebSocket):
 
         token = secrets.token_hex(16)
         SESSIONS[token] = Session(conn, owner=ws_user)
+        log.info("ssh connected user=%s target=%s token=%s", ws_user, label, token[:8])
         await send({"type": "connected", "token": token, "label": label, "name": name})
 
         async def pump():
@@ -366,6 +370,7 @@ async def ssh_ws(ws: WebSocket):
             pump_task.cancel()
         if token:
             SESSIONS.pop(token, None)
+            log.info("ssh session end user=%s token=%s", ws_user, token[:8])
         if chan:
             chan.close()
         if conn:

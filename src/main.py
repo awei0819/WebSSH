@@ -26,12 +26,14 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, Response
 
-from core import VERSION, install_security_headers
+from core import VERSION, install_security_headers, setup_logging
 from core import router as core_router
 from ssh import router as ssh_router
 from files import router as files_router
 from page import HTML
 import core    # 启动横幅打印 core.DATA_DIR
+
+setup_logging()   # 运行时日志（logs/app.log 按天滚动保留 7 天；uvicorn 日志一并路由）
 
 # 前端第三方库（xterm）随包离线提供。曾走 jsdelivr CDN：国内网络常不可达，
 # 库加载失败时登录/连接一切正常（标签还是绿的）但终端区域一片黑——故全部本地化，
@@ -107,4 +109,6 @@ if __name__ == "__main__":
     print(f"默认管理员： admin / Admin#1234（加盐哈希存于 data/auth.json，用户管理在设置里）")
     print(f"数据目录： {core.DATA_DIR}   启动参数： --no-tls 可回退 HTTP")
     print("若浏览器未自动打开，请手动访问上面的地址。按 Ctrl+C 退出。")
-    uvicorn.run(app, host=HOST, port=PORT, log_level="warning", server_header=False, **ssl_kw)
+    uvicorn.run(app, host=HOST, port=PORT, log_level="info", server_header=False,
+                log_config=None,   # 交由 core.setup_logging 统一接管：访问/错误日志入文件，
+                **ssl_kw)          # 控制台仍只显示 WARNING 以上（handler 分级）
