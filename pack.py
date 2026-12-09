@@ -358,7 +358,8 @@ def make_dist(arch, with_data):
     os.makedirs(src_dst)
     for f in ("main.py", "core.py", "ssh.py", "files.py", "page.py"):   # 应用模块（入口 + 业务）
         shutil.copy2(os.path.join("src", f), os.path.join(src_dst, f))
-    for f in ("xterm.js", "xterm.css", "xterm-fit.js"):                 # 离线前端库（src/vendor/）
+    os.makedirs(os.path.join(src_dst, "vendor"))              # 离线前端库目录（src/vendor/）
+    for f in ("xterm.js", "xterm.css", "xterm-fit.js"):
         shutil.copy2(os.path.join("src", "vendor", f), os.path.join(src_dst, "vendor", f))
     if os.path.exists("test_e2e.py"):                        # 新机自检（自带 src 双路径兼容）
         shutil.copy2("test_e2e.py", os.path.join(src_dst, "test_e2e.py"))
