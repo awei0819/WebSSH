@@ -8,6 +8,7 @@ import asyncssh
 from asyncssh.sftp import FX_PERMISSION_DENIED
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from starlette.requests import ClientDisconnect
 from urllib.parse import quote
 
 from ssh import _get_session, _sanitize_name
@@ -292,6 +293,12 @@ async def upload_part(request: Request, token: str, tid: str, offset: int,
             return {"committed": rec["committed"]}
         except _CONN_EXCS:
             raise _conn_down()                # 连接断开：内存态里 committed 未推进，残片留作续传
+        except ClientDisconnect:
+            # 客户端中止（取消上传/刷新页面/网络闪断）：上传场景的正常事件而非故障——
+            # committed 未推进、残片保留，前端自动重试或手动"重试"即从断点续传。
+            # 降为 info 一行，绝不按 ERROR+堆栈记录（会把正常操作吓成事故）
+            log.info("upload part aborted by client tid=%s offset=%d", tid, offset)
+            raise HTTPException(400, "客户端已中断上传")
         except HTTPException:
             raise
         except Exception as e:

@@ -171,6 +171,95 @@ def unzip_wheels(wheeldir, site_packages):
                 z.extractall(site_packages)
 
 
+# 应用模式（src/app.py：WebView2 窗口 + 托盘）依赖，仅 Windows 包携带。
+# pywebview 锁 5.4：6.x 自带的 WebView2 loader 与部分系统 Runtime 组合会致窗口
+# 无声崩溃（实测），且 5.4 的 closing 事件 bug 已在 app.py 里用原生 FormClosing 绕开
+APP_DEPS = ["pywebview==5.4", "pystray", "pillow", "pywin32", "pythonnet",
+            "clr_loader", "cffi", "pycparser", "bottle", "typing_extensions", "six"]
+
+
+def download_app_deps():
+    """下载 Windows 应用模式依赖。proxy_tools 只有 sdist（无 wheel），单独解包其
+    proxy_tools/ 包目录。独立于主依赖缓存目录，避免旧 .done 标记漏掉新增依赖"""
+    wheeldir = os.path.join("build_cache", "wheels-win-app")
+    done_flag = os.path.join(wheeldir, ".done")
+    if os.path.exists(done_flag):
+        return wheeldir
+    os.makedirs(wheeldir, exist_ok=True)
+    mirrors = ["https://pypi.tuna.tsinghua.edu.cn/simple", None]
+    base = [sys.executable, "-m", "pip", "download", "-d", wheeldir,
+            "--platform", "win_amd64", "--python-version", PYVER,
+            "--abi", "cp" + PYVER.replace(".", ""), "--implementation", "cp",
+            "--only-binary=:all:", "-q"]
+    sdist_cmd = [sys.executable, "-m", "pip", "download", "-d", wheeldir,
+                 "--no-deps", "--no-binary", ":all:", "-q", "proxy_tools"]
+    for reqs in (APP_DEPS, ["pywebview", "pystray", "pillow", "pywin32"]):
+        for idx in mirrors:
+            cmd = list(base)
+            if idx:
+                cmd += ["-i", idx]
+            cmd += reqs
+            try:
+                subprocess.run(cmd, check=True)
+                break
+            except subprocess.CalledProcessError:
+                continue
+        else:
+            continue
+        try:                                    # sdist 独立重试：缺了只降级不拖垮
+            subprocess.run(sdist_cmd + (["-i", mirrors[0]] if mirrors[0] else []), check=True)
+        except subprocess.CalledProcessError:
+            print("  [pack] ! proxy_tools sdist 下载失败（应用窗口将缺依赖）")
+        open(done_flag, "w").close()
+        return wheeldir
+    print("  [pack] ! 应用模式依赖下载失败——exe 入包也起不来，验收将判失败中止出包。"
+          " 请检查网络后删 build_cache/wheels-win-app 重试")
+    return None
+
+
+def _install_proxy_tools_sdist(wheeldir, site_packages):
+    """proxy_tools 无 wheel：从 sdist 解出 proxy_tools/ 包目录放进 site-packages"""
+    import tarfile
+    for fn in os.listdir(wheeldir):
+        if fn.startswith("proxy_tools-") and fn.endswith((".tar.gz", ".tgz")):
+            with tarfile.open(os.path.join(wheeldir, fn)) as t:
+                members = [m for m in t.getmembers()
+                           if m.name.split("/")[0].startswith("proxy_tools-")
+                           and "/proxy_tools/" in m.name]
+                t.extractall(site_packages, members=members, filter="data")
+            src = os.path.join(site_packages, members[0].name.split("/")[0], "proxy_tools")
+            shutil.copytree(src, os.path.join(site_packages, "proxy_tools"),
+                            dirs_exist_ok=True)
+            shutil.rmtree(os.path.join(site_packages, members[0].name.split("/")[0]),
+                          ignore_errors=True)
+            return
+
+
+def build_win_launcher(dist_dir):
+    """用 PyInstaller 把 tools_win_launcher.py 打成 WebSSH.exe（应用模式入口）。
+    开发机无 PyInstaller 或构建失败时返回 None——包内仍有 WebSSH.vbs 兜底"""
+    try:
+        import PyInstaller  # noqa: F401  仅探测
+    except ImportError:
+        print("  [pack] 未安装 PyInstaller，跳过 WebSSH.exe（python -m pip install pyinstaller）")
+        return None
+    icon = os.path.abspath(os.path.join("assets", "webssh.ico"))   # 绝对路径：--specpath 会改变相对基准
+    tmp_dist = os.path.join("build_cache", "launcher_build")
+    cmd = [sys.executable, "-m", "PyInstaller", "--onefile", "--noconsole", "--clean",
+           "--name", "WebSSH"] + (["--icon", icon] if os.path.exists(icon) else []) + \
+          ["--distpath", tmp_dist, "--specpath", tmp_dist, "--workpath",
+           os.path.join(tmp_dist, "work"), os.path.abspath("tools_win_launcher.py")]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True)
+        exe = os.path.join(tmp_dist, "WebSSH.exe")
+        if os.path.exists(exe):
+            shutil.copy2(exe, os.path.join(dist_dir, "WebSSH.exe"))
+            return os.path.join(dist_dir, "WebSSH.exe")
+    except Exception as e:
+        print(f"  [pack] ! WebSSH.exe 构建失败：{e}")
+    return None
+
+
 # ---------------------------------------------------------------- 运行时
 def runtime_py(arch):
     """该架构运行时里 Python 可执行文件的相对路径"""
@@ -356,7 +445,7 @@ def make_dist(arch, with_data):
     # 应用代码放包内 src/（与仓库结构一致）；core.BASE_DIR 双布局识别已兼容
     src_dst = os.path.join(dst, "src")
     os.makedirs(src_dst)
-    for f in ("main.py", "core.py", "ssh.py", "files.py", "page.py"):   # 应用模块（入口 + 业务）
+    for f in ("main.py", "core.py", "ssh.py", "files.py", "page.py", "app.py"):  # 应用模块（服务+应用模式入口）
         shutil.copy2(os.path.join("src", f), os.path.join(src_dst, f))
     os.makedirs(os.path.join(src_dst, "vendor"))              # 离线前端库目录（src/vendor/）
     for f in ("xterm.js", "xterm.css", "xterm-fit.js"):
@@ -370,6 +459,19 @@ def make_dist(arch, with_data):
     if arch == "win-x64":                    # 唯一启动脚本：run.bat / run.sh
         with open(os.path.join(dst, "run.bat"), "w", encoding="utf-8", newline="\r\n") as f:
             f.write(WIN_LAUNCHER)
+        # ---- 应用模式（双击 exe 出独立窗口 + 托盘；vbs/run.bat 并存兜底）----
+        app_wheels = download_app_deps()
+        if app_wheels:
+            sp = os.path.join(dst, "runtime", "Lib", "site-packages")
+            print("  [pack] 解包应用模式依赖（pywebview/pystray 等）...")
+            unzip_wheels(app_wheels, sp)
+            _install_proxy_tools_sdist(app_wheels, sp)
+        if os.path.exists("assets"):
+            copy_tree(dst, "assets", "assets")
+        if os.path.exists("WebSSH.vbs"):
+            shutil.copy2("WebSSH.vbs", os.path.join(dst, "WebSSH.vbs"))
+        if build_win_launcher(dst):
+            print("  [pack] WebSSH.exe 已入包（应用模式入口）")
     else:
         with open(os.path.join(dst, "run.sh"), "w", encoding="utf-8", newline="\n") as f:
             f.write(UNIX_LAUNCHER)
@@ -418,6 +520,11 @@ def verify_dist(out, fmt):
             bat = z.read(entry).decode(errors="replace")
             if "src" not in bat or "main.py" not in bat:
                 problems.append("run.bat 未启动 src/main.py")
+        for f in ("WebSSH/WebSSH.exe", "WebSSH/assets/webssh.ico", "WebSSH/WebSSH.vbs",
+                  "WebSSH/src/app.py", "WebSSH/runtime/Lib/site-packages/webview/__init__.py",
+                  "WebSSH/runtime/Lib/site-packages/pystray/__init__.py"):
+            if f not in names:
+                problems.append("缺应用模式文件 " + f)
     else:
         t = tarfile.open(out)
         members = t.getmembers()
